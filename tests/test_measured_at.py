@@ -78,34 +78,63 @@ class LateReadingsTest(unittest.TestCase):
     def setUp(self):
         httpstation.sessions.clear()
         httpstation.late_readings.clear()
+        httpstation.late_counts.clear()
+        httpstation.seen_times.clear()
 
     def post(self, t: int) -> int:
-        import json, urllib.request
+        import json, urllib.error, urllib.request
         req = urllib.request.Request(
             f"http://127.0.0.1:{self.port}/",
             data=json.dumps(body(f"{VALUES},measured_at:{t}", measured_at=t)).encode(),
             headers={"Content-Type": "application/json"},
         )
-        with urllib.request.urlopen(req, timeout=5) as r:
-            return r.status
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                return r.status
+        except urllib.error.HTTPError as e:
+            return e.code
+
+    def _check_all_once(self, sent):
+        first = self.station.get_data()
+        self.assertEqual(sorted(m.timestamp for m in first), sorted(sent))
+        second = self.station.get_data()
+        self.assertEqual([m.timestamp for m in second], [max(sent)])
 
     @mock.patch.object(Altruist, "_is_address_in_subscription", return_value=True)
-    def test_late_readings_reach_feeders_once(self, _):
+    def test_backlog_oldest_first_reaches_feeders_once(self, _):
+        now = int(time.time())
+        sent = [now - 450, now - 300, now - 150, now]
+        for t in sent:
+            self.assertEqual(self.post(t), 200)
+        self._check_all_once(sent)
+
+    @mock.patch.object(Altruist, "_is_address_in_subscription", return_value=True)
+    def test_backlog_newest_first_reaches_feeders_once(self, _):
         now = int(time.time())
         sent = [now, now - 150, now - 300, now - 450]
         for t in sent:
             self.assertEqual(self.post(t), 200)
-        first = self.station.get_data()
-        self.assertEqual(sorted(m.timestamp for m in first), sorted(sent))
-        second = self.station.get_data()
-        self.assertEqual([m.timestamp for m in second], [now])
+        self._check_all_once(sent)
 
     @mock.patch.object(Altruist, "_is_address_in_subscription", return_value=True)
-    def test_newer_reading_replaces_latest(self, _):
+    def test_replayed_reading_is_queued_once(self, _):
         now = int(time.time())
-        self.post(now - 300)
         self.post(now)
-        self.assertEqual([m.timestamp for m in self.station.get_data()], [now])
+        for _ in range(3):
+            self.assertEqual(self.post(now - 600), 200)
+        self.assertEqual(self.post(now), 200)
+        self.assertEqual(sorted(m.timestamp for m in self.station.get_data()), [now - 600, now])
+
+    @mock.patch.object(Altruist, "_is_address_in_subscription", return_value=True)
+    def test_per_sensor_cap_refuses_with_503(self, _):
+        now = int(time.time())
+        with mock.patch.object(httpstation, "LATE_READINGS_PER_SENSOR_MAX", 2):
+            self.assertEqual(self.post(now - 300), 200)
+            self.assertEqual(self.post(now - 200), 200)
+            self.assertEqual(self.post(now - 100), 503)
+        self.assertEqual(sorted(m.timestamp for m in self.station.get_data()), [now - 300, now - 200])
+        self.assertEqual(self.post(now - 100), 200)
+        self.assertEqual([m.timestamp for m in self.station.get_data()], [now - 100])
 
 
 if __name__ == "__main__":

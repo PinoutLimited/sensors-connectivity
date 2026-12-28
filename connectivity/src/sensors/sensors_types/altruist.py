@@ -128,6 +128,7 @@ class Altruist(Device):
 
         self._measurements_formatter(sensors_data)
         self.timestamp = measured_at if measured_at is not None else int(time.time())
+        self.has_measured_at = measured_at is not None
         self.measurement.update({"timestamp": self.timestamp})
 
     def _check_signature(self, sensor_data: str) -> bool:
