@@ -94,6 +94,30 @@ class LateReadingsTest(unittest.TestCase):
         except urllib.error.HTTPError as e:
             return e.code
 
+    @mock.patch.object(Altruist, "_is_address_in_subscription", return_value=True)
+    def test_old_form_does_not_touch_replay_table(self, _):
+        now = int(time.time())
+        a = Altruist(body(f"{VALUES},time:{str(now)[:-2]}"))
+        with httpstation.thlock:
+            httpstation.sessions[a.id] = a
+        self.post(now)
+        self.assertEqual(list(httpstation.seen_times), [KEY.ss58_address])
+        httpstation.seen_times.clear()
+        import json, urllib.request
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/",
+            data=json.dumps(body(f"{VALUES},time:{str(now)[:-2]}")).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        urllib.request.urlopen(req, timeout=5).close()
+        self.assertEqual(httpstation.seen_times, {})
+
+    def test_expired_sensors_leave_replay_table(self):
+        httpstation.seen_times["old"] = {1: time.time() - httpstation.SEEN_TTL_S - 1}
+        httpstation.seen_times["fresh"] = {2: time.time()}
+        self.station.get_data()
+        self.assertEqual(list(httpstation.seen_times), ["fresh"])
+
     def _check_all_once(self, sent):
         first = self.station.get_data()
         self.assertEqual(sorted(m.timestamp for m in first), sorted(sent))

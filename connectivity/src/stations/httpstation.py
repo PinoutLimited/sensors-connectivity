@@ -35,6 +35,17 @@ seen_times: tp.Dict[str, tp.Dict[int, float]] = {}
 SEEN_TTL_S = 24 * 60 * 60 + 300
 
 
+def _expire_seen() -> None:
+    """Caller holds thlock. Drops sensors with nothing inside the replay window."""
+    now = time.time()
+    for sensor_id in list(seen_times):
+        times = seen_times[sensor_id]
+        for t in [t for t, at in times.items() if now - at > SEEN_TTL_S]:
+            del times[t]
+        if not times:
+            del seen_times[sensor_id]
+
+
 def _seen_before(sensor_id: str, timestamp: int) -> bool:
     """Caller holds thlock. Records the pair and says whether it was already there."""
     now = time.time()
@@ -110,10 +121,12 @@ class RequestHandler(BaseHTTPRequestHandler):
             return
         with thlock:
             if meas:
-                if _seen_before(meas.id, meas.timestamp):
+                # Only signature-verified readings with measured_at touch the
+                # replay table; unsigned sensor types choose their own ids.
+                queue_it = getattr(meas, "has_measured_at", False)
+                if queue_it and _seen_before(meas.id, meas.timestamp):
                     self._set_headers()
                     return
-                queue_it = getattr(meas, "has_measured_at", False)
                 if queue_it and (len(late_readings) >= LATE_READINGS_MAX
                                  or late_counts.get(meas.id, 0) >= LATE_READINGS_PER_SENSOR_MAX):
                     # 503 keeps the reading on the device for a later retry.
@@ -177,6 +190,7 @@ class HTTPStation(IStation):
             late = late_readings[:]
             late_readings.clear()
             late_counts.clear()
+            _expire_seen()
         queued = {(m.id, m.timestamp) for m in late}
         for k, v in stripped.items():
             # A latest reading that carries measured_at is already in the queue
