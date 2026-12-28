@@ -21,6 +21,10 @@ logging.config.dictConfig(LOGGING_CONFIG)
 logger = logging.getLogger("sensors-connectivity")
 thlock = threading.RLock()
 sessions = dict()
+# Readings older than the sensor's latest one (sent late by the device). They
+# must not replace the latest reading, and each one goes to the feeders once.
+late_readings: tp.List = []
+LATE_READINGS_MAX = 50000
 last_sensors_update = time.time()
 
 ALIVE_SENSORS_METRIC = Gauge("connectivity_sensors_alive_total", "return number of active sessions")
@@ -83,7 +87,14 @@ class RequestHandler(BaseHTTPRequestHandler):
             return
         with thlock:
             if meas:
-                sessions[meas.id] = meas
+                latest = sessions.get(meas.id)
+                if latest is None or meas.timestamp >= latest.timestamp:
+                    sessions[meas.id] = meas
+                else:
+                    late_readings.append(meas)
+                    if len(late_readings) > LATE_READINGS_MAX:
+                        dropped = late_readings.pop(0)
+                        logger.warning(f"HTTP Station: late readings full, dropped {dropped.id} at {dropped.timestamp}")
         self._set_headers()
 
 
@@ -130,6 +141,9 @@ class HTTPStation(IStation):
         with thlock:
             stripped = self.drop_dead_sensors(sessions)
             ALIVE_SENSORS_METRIC.set(len(stripped))
+            late = late_readings[:]
+            late_readings.clear()
         for k, v in stripped.items():
             result.append(v)
+        result.extend(late)
         return result

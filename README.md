@@ -30,6 +30,8 @@ Sensors Connectivity Provider
 
 **Validation.** Each incoming message is verified: ED25519 signature check, then RWS (Robonomics Web Services) subscription lookup on both Kusama and Polkadot parachains. Sensor types are routed via `sensors_fabric.py` based on payload fields.
 
+**Late readings (Altruist).** A device that could not deliver a reading may send it later with an integer `measured_at` (Unix seconds) and a signature over `{sensordatavalues},measured_at:{measured_at}`. The node accepts it up to 24 h in the past and 5 min in the future and stores it with that time. Without `measured_at` the signature is over `{sensordatavalues},time:{unix_seconds // 100}` and the reading gets its arrival time. A reading with `measured_at` is never checked against the `time:` form. Duplicates are possible after a retry or a node switch: consumers deduplicate by (sensor, timestamp).
+
 **IPFS publishing.** Validated data is published in real-time to IPFS pubsub topic `airalab.lighthouse.5.robonomics.eth`. Batched data is pinned through up to 4 gateways (local IPFS, Pinata, Crust, Temporal) managed by `pinning_manager.py`.
 
 **Datalog to chain.** Pinned IPFS hashes are written as datalogs to the Polkadot Robonomics parachain. The configured account uses RWS when it has an active subscription and falls back to a direct datalog transaction otherwise.
