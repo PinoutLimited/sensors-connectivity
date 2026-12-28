@@ -26,7 +26,7 @@ sessions = dict()
 # latest one per sensor for the online count and sensor rotation.
 late_readings: tp.List = []
 LATE_READINGS_MAX = 50000
-# One day of readings at the fastest send interval; one sensor cannot crowd out the rest.
+# Per sensor between two feeder runs; one sensor cannot crowd out the rest.
 LATE_READINGS_PER_SENSOR_MAX = 1500
 late_counts: tp.Dict[str, int] = {}
 # (sensor id -> accepted measured times) for the 24 h window, so a replayed
