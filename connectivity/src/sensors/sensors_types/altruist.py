@@ -1,5 +1,6 @@
 import threading
 import time
+import typing as tp
 from dataclasses import dataclass, field
 from substrateinterface import Keypair, KeypairType
 from substrateinterface.utils.ss58 import ss58_decode
@@ -30,6 +31,22 @@ _sub_cache_lock = threading.Lock()
 # over one long-lived connection per network, reconnected after an error.
 _rpc_lock = threading.Lock()
 _rws_clients: dict = {}
+
+# A device that could not deliver a reading keeps it and sends it later with
+# the time it was measured, signed as `measured_at:` (never `time:`).
+BACKFILL_MAX_AGE_S = 24 * 60 * 60
+BACKFILL_MAX_FUTURE_S = 300
+
+
+def parse_measured_at(raw) -> tp.Optional[int]:
+    """Unsigned decimal integer without leading zeros, or None."""
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw if raw >= 0 else None
+    if isinstance(raw, str) and raw.isascii() and raw.isdigit() and (raw == "0" or raw[0] != "0"):
+        return int(raw)
+    return None
 
 
 def _rws_for(remote_ws: str) -> RWS:
@@ -87,7 +104,20 @@ class Altruist(Device):
         self.device_model = str(self.data.get("device_model", ""))
         sensors_data: str = self.data["sensordatavalues"]
         self.measurement = {}
-        if not self._check_signature(sensors_data):
+        measured_at = None
+        if "measured_at" in self.data:
+            measured_at = parse_measured_at(self.data["measured_at"])
+            if measured_at is None:
+                print(f"Altruist sensor: measured_at is not an unsigned integer")
+                return
+            age = int(time.time()) - measured_at
+            if age > BACKFILL_MAX_AGE_S or age < -BACKFILL_MAX_FUTURE_S:
+                print(f"Altruist sensor: measured_at outside the accepted window, age {age} s")
+                return
+            signed_ok = self._check_signature_measured_at(sensors_data, measured_at)
+        else:
+            signed_ok = self._check_signature(sensors_data)
+        if not signed_ok:
             print(f"Altruist sensor: Signature is not verified")
             return
         elif not self._is_address_in_subscription():
@@ -97,7 +127,8 @@ class Altruist(Device):
         self.geo_lon = self.data["GPS_lon"]
 
         self._measurements_formatter(sensors_data)
-        self.timestamp = int(time.time())
+        self.timestamp = measured_at if measured_at is not None else int(time.time())
+        self.has_measured_at = measured_at is not None
         self.measurement.update({"timestamp": self.timestamp})
 
     def _check_signature(self, sensor_data: str) -> bool:
@@ -113,6 +144,16 @@ class Altruist(Device):
         print(f'singature: {self.data["signature"]}')
         sensor_data = f"{sensor_data},time:{timestamp}"
         return sender_keypair.verify(sensor_data, f"0x{self.data['signature']}")
+
+    def _check_signature_measured_at(self, sensor_data: str, measured_at: int) -> bool:
+        """No fallback to the `time:` form: a reading that carries measured_at
+        is accepted only with a signature over measured_at."""
+        sender_keypair = Keypair(
+            ss58_address=self.public, crypto_type=KeypairType.ED25519
+        )
+        return sender_keypair.verify(
+            f"{sensor_data},measured_at:{measured_at}", f"0x{self.data['signature']}"
+        )
 
     def _is_address_in_subscription(self) -> bool:
         key = (str(self.data.get("owner", "")), self.public)

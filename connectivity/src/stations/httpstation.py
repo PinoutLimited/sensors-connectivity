@@ -21,6 +21,44 @@ logging.config.dictConfig(LOGGING_CONFIG)
 logger = logging.getLogger("sensors-connectivity")
 thlock = threading.RLock()
 sessions = dict()
+# Readings that carry their own measured time. Each goes to the feeders once,
+# whatever order a device sends its backlog in; sessions still keeps the
+# latest one per sensor for the online count and sensor rotation.
+late_readings: tp.List = []
+LATE_READINGS_MAX = 50000
+# Per sensor between two feeder runs; one sensor cannot crowd out the rest.
+LATE_READINGS_PER_SENSOR_MAX = 1500
+late_counts: tp.Dict[str, int] = {}
+# (sensor id -> accepted measured times) for the 24 h window, so a replayed
+# signed reading is ignored instead of queued again.
+seen_times: tp.Dict[str, tp.Dict[int, float]] = {}
+SEEN_TTL_S = 24 * 60 * 60 + 300
+
+
+def _expire_seen() -> None:
+    """Caller holds thlock. Drops sensors with nothing inside the replay window."""
+    now = time.time()
+    for sensor_id in list(seen_times):
+        times = seen_times[sensor_id]
+        for t in [t for t, at in times.items() if now - at > SEEN_TTL_S]:
+            del times[t]
+        if not times:
+            del seen_times[sensor_id]
+
+
+def _seen_before(sensor_id: str, timestamp: int) -> bool:
+    """Caller holds thlock. Records the pair and says whether it was already there."""
+    now = time.time()
+    times = seen_times.setdefault(sensor_id, {})
+    if len(times) > LATE_READINGS_PER_SENSOR_MAX:
+        for t in [t for t, at in times.items() if now - at > SEEN_TTL_S]:
+            del times[t]
+        for t in sorted(times)[: max(0, len(times) - 2 * LATE_READINGS_PER_SENSOR_MAX)]:
+            del times[t]
+    if timestamp in times:
+        return True
+    times[timestamp] = now
+    return False
 last_sensors_update = time.time()
 
 ALIVE_SENSORS_METRIC = Gauge("connectivity_sensors_alive_total", "return number of active sessions")
@@ -83,7 +121,26 @@ class RequestHandler(BaseHTTPRequestHandler):
             return
         with thlock:
             if meas:
-                sessions[meas.id] = meas
+                # Only signature-verified readings with measured_at touch the
+                # replay table; unsigned sensor types choose their own ids.
+                queue_it = getattr(meas, "has_measured_at", False)
+                if queue_it and _seen_before(meas.id, meas.timestamp):
+                    self._set_headers()
+                    return
+                if queue_it and (len(late_readings) >= LATE_READINGS_MAX
+                                 or late_counts.get(meas.id, 0) >= LATE_READINGS_PER_SENSOR_MAX):
+                    # 503 keeps the reading on the device for a later retry.
+                    del seen_times[meas.id][meas.timestamp]
+                    logger.warning(f"HTTP Station: queue full for {meas.id}, refused {meas.timestamp}")
+                    self.send_response(503)
+                    self.end_headers()
+                    return
+                latest = sessions.get(meas.id)
+                if latest is None or meas.timestamp >= latest.timestamp:
+                    sessions[meas.id] = meas
+                if queue_it:
+                    late_readings.append(meas)
+                    late_counts[meas.id] = late_counts.get(meas.id, 0) + 1
         self._set_headers()
 
 
@@ -130,6 +187,15 @@ class HTTPStation(IStation):
         with thlock:
             stripped = self.drop_dead_sensors(sessions)
             ALIVE_SENSORS_METRIC.set(len(stripped))
+            late = late_readings[:]
+            late_readings.clear()
+            late_counts.clear()
+            _expire_seen()
+        queued = {(m.id, m.timestamp) for m in late}
         for k, v in stripped.items():
-            result.append(v)
+            # A latest reading that carries measured_at is already in the queue
+            # the first time; after that it is re-read from sessions as before.
+            if (v.id, v.timestamp) not in queued:
+                result.append(v)
+        result.extend(late)
         return result
